@@ -411,7 +411,7 @@
 
   /* ---------- direct text editing (gated on EDIT) ---------- */
   const editUndo = [];   // {el, prev} stack, separate from draw's undoStack
-  const EDIT_SELECTOR = 'h1,h2,h3,h4,h5,h6,p,li,span,td,th,a,blockquote,figcaption';
+  const EDIT_SELECTOR = 'h1,h2,h3,h4,h5,h6,p,li,span,td,th,a,blockquote,figcaption,div';
 
   function syncEdit() {
     if (!EDIT) return;
