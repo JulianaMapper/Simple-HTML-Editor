@@ -1,0 +1,9 @@
+__pycache__/
+.DS_Store
+comments.json
+comments.applied.json
+review.done
+*.backup-*
+*.review.html
+annotation-layer-*.png
+annotated-*.png
