@@ -170,7 +170,7 @@
       return r.ok;
     } catch (e) { return false; }
   }
-  async function postSave(oldText, newText) {
+  async function postSave(oldText, newText, el) {
     try {
       const r = await fetch(`${BASE}/save`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Review-Token': TOKEN },
@@ -178,7 +178,16 @@
       });
       const data = await r.json().catch(() => null);
       if (data && data.ok) showToast('Saved to file ✓');
-      else showToast("Couldn't autosave — leave a 💬 comment instead");
+      else {
+        showToast("Couldn't autosave — saved as a comment for Claude to apply");
+        // server is reachable but couldn't match the old text — don't lose the
+        // reviewer's typed change, hand it to the comment flow pre-filled
+        if (el) {
+          openBox(el);
+          ta.value = newText;
+          ta.focus();
+        }
+      }
     } catch (e) {
       showToast('Claude offline — edit not saved');
     }
@@ -423,15 +432,22 @@
     document.body.classList.add('rv-edit-on');
 
     let editSnap = null;
+    let editHintShown = false;
     editEls.forEach(el => {
-      el.addEventListener('focus', () => { editSnap = el.textContent; });
+      el.addEventListener('focus', () => {
+        editSnap = el.textContent;
+        if (!editHintShown) {
+          editHintShown = true;
+          showToast('Type your change, then click outside the box to save');
+        }
+      });
       el.addEventListener('blur', () => {
         // no mode guard: entering comment/draw mode blurs a focused box, and a
         // real pending change must still reach the file
         if (editSnap !== null && el.textContent !== editSnap) {
           editUndo.push({ el, prev: editSnap });
           undoBtn.style.display = 'block';
-          postSave(editSnap, el.textContent);
+          postSave(editSnap, el.textContent, el);
         }
         editSnap = null;
       });
@@ -442,7 +458,7 @@
       if (!last) return;
       const cur = last.el.textContent;
       last.el.textContent = last.prev;
-      postSave(cur, last.prev);
+      postSave(cur, last.prev, last.el);
       if (!editUndo.length) undoBtn.style.display = 'none';
     };
   }
