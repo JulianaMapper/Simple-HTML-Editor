@@ -3,6 +3,7 @@ __pycache__/
 comments.json
 comments.applied.json
 review.done
+.rv-activity
 *.backup-*
 *.review.html
 annotation-layer-*.png

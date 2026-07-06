@@ -5,12 +5,18 @@ description: Open an HTML file in comment mode so the reviewer can click element
 
 # HTML Review Loop
 
-Puts a live-editing + comment overlay on an HTML file. The reviewer can type directly into any text to fix it themselves, or leave comments/drawings for you; both flow back to this session automatically via a local listener, waking you when they click "Done reviewing".
+Puts a live-editing + comment overlay on an HTML file. The reviewer can type directly into any text to fix it themselves, or leave comments/drawings for you; both flow back to this session automatically via a local listener. You don't have to wait for "Done reviewing" — feedback also arrives in automatic waves after a quiet pause, and "Done reviewing" still means the round is over.
 
 Tool dir: `~/Tools/html-review-loop/` (`inject.py`, `review-listener.py`, `review-overlay.js`, `composite.py`).
 **Never Read the overlay or listener files into context** — they are injected/run via shell only. (Only read them when developing the tool itself.)
 
-Three ways to give feedback in the browser: **direct editing** (click into any text and type — autosaves straight to the real file, no tokens spent, ↶ Undo reverts box-by-box), **💬 Comment** (click an element, type a note → text comment for you to apply), and **✏️ Draw** (pen/arrow/box freehand → a drawing). Comment and Draw flow back through the listener and watcher; direct edits never do — they land on disk immediately and don't wake you.
+Three feedback modes (one active at a time; Comment/Draw suspend editing, and exiting them returns to the ✏️ Edit toggle's state):
+
+1. **✏️ Edit** — **on by default** in served mode: the reviewer just clicks into any eligible text, types, then clicks outside the box. Autosaves straight to the real file, no tokens spent, ↶ Undo reverts box-by-box; the toolbar toggle turns editing off. If the same text appears more than once on the page, the overlay tells the server exactly which occurrence was edited, so it doesn't rewrite the wrong duplicate.
+2. **💬 Comment** — **right-click any element, from any mode** (the fastest way — mid-edit, right-click, drop a note, keep editing) → the note box opens on that element; or use the 💬 button for click-to-comment mode with hover highlighting. Either way → a text comment for you to apply.
+3. **🖊 Draw** — pen/arrow/box freehand → a drawing.
+
+Comment and Draw flow back through the listener and watcher; direct edits never do — they land on disk immediately and don't need you.
 
 ## Start a review round
 
@@ -18,11 +24,11 @@ Run these steps (DIR = directory containing the HTML file):
 
 1. **Start the server** (background Bash, `run_in_background: true`):
    `python3 ~/Tools/html-review-loop/review-listener.py "<file.html>"`
-   Its first stdout line is the chosen PORT (usually 4747). Remove any stale `<DIR>/comments.json` and `<DIR>/review.done` first.
+   Its first stdout line is the chosen PORT (usually 4747). Remove any stale `<DIR>/comments.json`, `<DIR>/review.done`, and `<DIR>/.rv-activity` first.
 2. **Start the watcher** (background Bash, `run_in_background: true`) — its exit wakes you:
    `bash ~/Tools/html-review-loop/watch.sh "<DIR>"`
-   It exits printing `comments` when new comments have been quiet for ~10s (apply them right away), or `done` when they click Done reviewing.
-3. **Open it**: `open "http://127.0.0.1:<PORT>/"` and tell the reviewer: type directly into any text to fix it themselves — **the save happens when they click outside the box** (watch for the "Saved to file ✓" toast; no tokens, ↶ Undo reverts the last edit box-by-box); use 💬 Comment or ✏️ Draw for anything that needs your judgment. **Done reviewing** means that's everything. Each comment also lands on their clipboard as backup.
+   It exits printing `wave` when there's unflushed feedback and the reviewer has gone quiet for ~45s (an interim batch — apply it and keep watching, the round isn't over), or `done` when they click Done reviewing (the round IS over).
+3. **Open it**: `open "http://127.0.0.1:<PORT>/"` and tell the reviewer: editing is already on — click into any text, type, and **the save happens when they click outside the box** (watch for the "Saved to file ✓" toast; no tokens, ↶ Undo reverts the last edit box-by-box). For anything that needs your judgment, **right-click the element and drop a note — the fastest way to comment, works even mid-edit** — or use 💬 Comment / 🖊 Draw modes. They don't need to click Done for you to see feedback — it arrives in waves automatically — but **Done reviewing** means they're finished. Each comment also lands on their clipboard as backup.
 
 ## When the watcher wakes you
 
@@ -31,9 +37,9 @@ Run these steps (DIR = directory containing the HTML file):
 3. **Drawing entries:** composite the layer over a clean render, then read the result with a subagent (never Read images in the main thread):
    `python3 ~/Tools/html-review-loop/composite.py "<original.html>" "<DIR>/<layer>" <width> <height>`
    It prints an `annotated-NN.png` path. Hand that path + the entry's `note` to a subagent to describe what they drew (arrows/boxes/scribbles + where), then apply that as an edit to the original file.
-4. **Text comments:** apply to the HTML file directly (there's no `.review.html` copy in served mode — the server reads the original fresh on every request). Locate elements by selector; if a selector doesn't match, find the element by its `text` excerpt. Note: any **direct edits** they made are already in the file — don't re-apply them or be surprised the file differs from what you last wrote. A `<stem>.backup-*.html` may exist alongside it if they edited directly; leave it, it's safe to delete once they're happy.
-5. If the watcher printed `comments` (not `done`): FIRST move `comments.json` aside (`mv comments.json comments.applied.json` — otherwise the restarted watcher re-fires on the same content; the `annotation-layer-*.png` files can stay), then restart the watcher and keep listening — they may still be reviewing. Briefly note what you changed.
-6. If `done`: delete `comments.json`, `review.done`, and any `annotation-layer-*.png`/`annotated-*.png`, kill the server task, summarize all changes, and offer another round (re-run the steps — restarting the server stamps a new version so old pins clear).
+4. **Text comments:** apply to the HTML file directly (there's no `.review.html` copy in served mode — the server reads the original fresh on every request). Locate elements by selector; if a selector doesn't match, find the element by its `text` excerpt. Note: any **direct edits** they made are already in the file — don't re-apply them or be surprised the file differs from what you last wrote. A `<stem>.backup-<timestamp>.html` file may exist alongside it (one per save, newest 20 kept); leave them, they're safe to delete once the reviewer is happy.
+5. If the watcher printed `wave` (not `done`): this is an interim batch, NOT the end of the review. FIRST move `comments.json` aside (`mv comments.json comments.applied.json` — otherwise the restarted watcher re-fires on the same content; the `annotation-layer-*.png` files can stay), then restart the watcher and keep listening — they're still reviewing. Briefly note what you changed.
+6. If `done`: delete `comments.json`, `review.done`, `.rv-activity`, and any `annotation-layer-*.png`/`annotated-*.png`, kill the server task, summarize all changes, and offer another round (re-run the steps — restarting the server stamps a new version so old pins clear).
 
 ## No-listener / paste mode (Cowork etc.)
 

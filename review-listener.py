@@ -15,6 +15,7 @@ import re
 import secrets
 import shutil
 import sys
+import threading
 import time
 from datetime import datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -30,7 +31,24 @@ OVERLAY_JS_PATH = TOOL_DIR / "review-overlay.js"
 VERSION = str(int(time.time()))
 TOKEN = secrets.token_urlsafe(16)
 PORT = None  # set once the server has bound a port
-backed_up = {"done": False}
+
+# Guards the read-modify-write on TARGET (in _do_save) and on comments.json
+# (/comment append, /done rewrite) — the server is a ThreadingHTTPServer, so
+# concurrent requests are real (e.g. several saves fired close together).
+_LOCK = threading.Lock()
+
+BACKUP_RETENTION = 20
+ACTIVITY_FILE = OUT / ".rv-activity"
+
+
+def _touch_activity():
+    """Record the time of the most recent reviewer action (save/comment/
+    annotation) so watch.sh can tell whether things have gone quiet, even
+    when the activity was a direct edit that never touched comments.json."""
+    try:
+        ACTIVITY_FILE.write_text(str(time.time()))
+    except OSError:
+        pass
 
 
 def _inject(html):
@@ -94,33 +112,114 @@ def _escape_for_html(new):
     return "".join(out)
 
 
-def _do_save(old, new):
-    """Exact first-occurrence replace in the original file; falls back to an
-    entity-and-whitespace-tolerant regex match, since `old` is the browser's
-    rendered textContent while the source may hold HTML entities and/or
-    differently-wrapped whitespace. Returns True on success."""
-    doc = TARGET.read_text(encoding="utf-8")
+# Must match EDIT_SELECTOR in review-overlay.js so the server's occurrence
+# count lines up with the browser's DOM-order occurrence count.
+_LEAF_TAGS = "h1|h2|h3|h4|h5|h6|p|li|span|td|th|a|blockquote|figcaption|div"
+_LEAF_RE = re.compile(
+    r"<(%s)\b[^>]*>([^<]*)</\1>" % _LEAF_TAGS, re.IGNORECASE
+)
+
+
+def _text_segment_spans(doc):
+    """Yield (start, end) spans of `doc` that are the inner text of a *leaf*
+    element matching one of the overlay's editable tag names — i.e. an
+    opening tag, then text with no further tags, then the matching closing
+    tag. This mirrors the client-side eligibility rule (leaf element,
+    `children.length === 0`) closely enough that document order here matches
+    `editEls` order in the browser. Restricting to these spans (rather than
+    any text between any two tags) avoids miscounting against the same
+    string sitting in a non-editable spot that still happens to be
+    tag-bounded, like <title>TBD</title> or a <script> literal — both would
+    otherwise look like an occurrence of "TBD" that the overlay never
+    offered as editable."""
+    for m in _LEAF_RE.finditer(doc):
+        yield m.span(2)
+
+
+def _replace_nth_in_segments(doc, find_matches, replacement, occurrence):
+    """Walk text segments in document order; `find_matches(segment)` returns
+    a list of (start, end) spans local to that segment. Replace the
+    `occurrence`-th match (0-based, counted across all segments) with
+    `replacement`. Returns (new_doc, True) on success, (doc, False) if fewer
+    than occurrence+1 matches exist."""
+    count = 0
+    for seg_start, seg_end in _text_segment_spans(doc):
+        segment = doc[seg_start:seg_end]
+        for m_start, m_end in find_matches(segment):
+            if count == occurrence:
+                abs_start, abs_end = seg_start + m_start, seg_start + m_end
+                return doc[:abs_start] + replacement + doc[abs_end:], True
+            count += 1
+    return doc, False
+
+
+def _exact_matches(segment, needle):
+    spans = []
+    start = 0
+    while True:
+        idx = segment.find(needle, start)
+        if idx == -1:
+            break
+        spans.append((idx, idx + len(needle)))
+        start = idx + 1
+    return spans
+
+
+def _prune_backups(keep=BACKUP_RETENTION):
+    suffix = TARGET.suffix or ".html"
+    backups = sorted(TARGET.parent.glob(f"{TARGET.stem}.backup-*{suffix}"))
+    for old_bak in backups[:-keep] if len(backups) > keep else []:
+        try:
+            old_bak.unlink()
+        except OSError:
+            pass
+
+
+def _backup():
+    """Snapshot the current on-disk file before it's overwritten. Timestamp
+    includes microseconds so back-to-back saves never collide. Keeps only
+    the newest BACKUP_RETENTION backups per target stem."""
+    ts = datetime.now().strftime("%Y-%m-%dT%H%M%S.%f")
+    suffix = TARGET.suffix or ".html"
+    bak = TARGET.with_name(f"{TARGET.stem}.backup-{ts}{suffix}")
+    shutil.copy(TARGET, bak)
+    print(f"[backup] {bak.name}", flush=True)
+    _prune_backups()
+
+
+def _do_save(old, new, occurrence=0):
+    """Replace the `occurrence`-th (0-based) rendered-text match of `old`
+    with `new` in the original file. Tries an exact substring match first;
+    if that doesn't yield enough matches, falls back to an entity-and-
+    whitespace-tolerant regex, since `old` is the browser's rendered
+    textContent while the source may hold HTML entities and/or differently-
+    wrapped whitespace. Both paths only match within text-node spans (see
+    `_text_segment_spans`) so the count lines up with DOM occurrence order.
+    Returns True on success; on failure the file is left untouched."""
     escaped_new = _escape_for_html(new)
-    if old in doc:
-        new_doc = doc.replace(old, escaped_new, 1)
-    else:
-        pat = _build_tolerant_pattern(old)
-        new_doc, n = re.subn(pat, lambda m: escaped_new, doc, count=1)
-        if not n:
-            print(f"[save] NOT FOUND: {old[:60]!r}", flush=True)
+
+    with _LOCK:
+        doc = TARGET.read_text(encoding="utf-8")
+
+        new_doc, ok = _replace_nth_in_segments(
+            doc, lambda seg: _exact_matches(seg, old), escaped_new, occurrence
+        )
+        if not ok:
+            pattern = re.compile(_build_tolerant_pattern(old))
+            new_doc, ok = _replace_nth_in_segments(
+                doc,
+                lambda seg: [(m.start(), m.end()) for m in pattern.finditer(seg)],
+                escaped_new,
+                occurrence,
+            )
+        if not ok:
+            print(f"[save] NOT FOUND (occurrence {occurrence}): {old[:60]!r}", flush=True)
             return False
 
-    if not backed_up["done"]:
-        ts = datetime.now().strftime("%Y-%m-%d-%H%M%S")
-        suffix = TARGET.suffix or ".html"
-        bak = TARGET.with_name(f"{TARGET.stem}.backup-{ts}{suffix}")
-        shutil.copy(TARGET, bak)
-        backed_up["done"] = True
-        print(f"[backup] {bak.name}", flush=True)
-
-    TARGET.write_text(new_doc, encoding="utf-8")
-    print(f"[save] {old[:40]!r} -> {new[:40]!r}", flush=True)
-    return True
+        _backup()
+        TARGET.write_text(new_doc, encoding="utf-8")
+        print(f"[save] occ={occurrence} {old[:40]!r} -> {new[:40]!r}", flush=True)
+        return True
 
 
 def _host_allowed(headers):
@@ -173,7 +272,9 @@ class Handler(SimpleHTTPRequestHandler):
         data = json.loads(body or "{}")
 
         if self.path == "/save":
-            ok = _do_save(data.get("old", ""), data.get("new", ""))
+            occurrence = data.get("occurrence") or 0
+            ok = _do_save(data.get("old", ""), data.get("new", ""), occurrence)
+            _touch_activity()
             self._json()
             if ok:
                 self.wfile.write(b'{"ok": true}')
@@ -183,28 +284,33 @@ class Handler(SimpleHTTPRequestHandler):
 
         cpath = OUT / "comments.json"
         if self.path == "/comment":
-            existing = json.loads(cpath.read_text()) if cpath.exists() else []
-            existing.append(data)
-            cpath.write_text(json.dumps(existing, indent=2))
+            with _LOCK:
+                existing = json.loads(cpath.read_text()) if cpath.exists() else []
+                existing.append(data)
+                cpath.write_text(json.dumps(existing, indent=2))
+            _touch_activity()
         elif self.path == "/annotation":
-            existing = json.loads(cpath.read_text()) if cpath.exists() else []
-            n = len([e for e in existing if e.get("type") == "drawing"]) + 1
-            fname = f"annotation-layer-{n:02d}.png"
-            png = data.get("png", "")
-            b64 = png.split(",", 1)[1] if "," in png else png
-            (OUT / fname).write_bytes(base64.b64decode(b64))
-            existing.append({
-                "type": "drawing", "layer": fname,
-                "width": data.get("width"), "height": data.get("height"),
-                "note": data.get("note", ""),
-            })
-            cpath.write_text(json.dumps(existing, indent=2))
+            with _LOCK:
+                existing = json.loads(cpath.read_text()) if cpath.exists() else []
+                n = len([e for e in existing if e.get("type") == "drawing"]) + 1
+                fname = f"annotation-layer-{n:02d}.png"
+                png = data.get("png", "")
+                b64 = png.split(",", 1)[1] if "," in png else png
+                (OUT / fname).write_bytes(base64.b64decode(b64))
+                existing.append({
+                    "type": "drawing", "layer": fname,
+                    "width": data.get("width"), "height": data.get("height"),
+                    "note": data.get("note", ""),
+                })
+                cpath.write_text(json.dumps(existing, indent=2))
+            _touch_activity()
         elif self.path == "/done":
             # done carries the authoritative text batch; keep any drawing entries
-            existing = json.loads(cpath.read_text()) if cpath.exists() else []
-            drawings = [e for e in existing if e.get("type") == "drawing"]
-            cpath.write_text(json.dumps(data.get("comments", []) + drawings, indent=2))
-            (OUT / "review.done").write_text("done")
+            with _LOCK:
+                existing = json.loads(cpath.read_text()) if cpath.exists() else []
+                drawings = [e for e in existing if e.get("type") == "drawing"]
+                cpath.write_text(json.dumps(data.get("comments", []) + drawings, indent=2))
+                (OUT / "review.done").write_text("done")
         self._json()
         self.wfile.write(b'{"ok": true}')
 

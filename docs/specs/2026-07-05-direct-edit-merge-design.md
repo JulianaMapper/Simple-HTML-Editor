@@ -117,3 +117,127 @@ nothing the skill's watcher doesn't already do.
   block DNS-rebinding attacks from an unrelated page open in the same browser.
 - The `file://` `inject.py` fallback has no listener to talk to, so it stays
   clipboard-only by design — no token, no `/save` support.
+
+## Round 2 addendum (2026-07-05): occurrence-aware saves, locking, rolling
+backups, an Edit toggle, and auto-send waves
+
+Prompted by a real-use bug: editing the *second* of two identical "TBD"
+paragraphs silently rewrote the *first*. Bundled with a few other
+hardening/UX items surfaced by review.
+
+### Occurrence-aware `/save`
+- The overlay computes a 0-based `occurrence` index client-side: among the
+  fixed `editEls` list (leaf elements matching `EDIT_SELECTOR`, captured at
+  page load, in document order), count how many have text equal to the
+  pre-edit snapshot, and note this element's position among them. The edited
+  element itself is compared using its *snapshot* text, not its live
+  (already-changed) text, so the count reflects the moment the old text
+  existed. Sent to the server as `{old, new, occurrence}`; `occurrence`
+  defaults to `0` server-side if omitted, so old clients keep working.
+- Server-side, `_do_save` no longer does a blind `str.replace(..., 1)`. It
+  restricts matching to spans found by `_LEAF_RE` — a regex that matches
+  `<tag ...>text</tag>` for the same tag names as `EDIT_SELECTOR`
+  (`h1..h6,p,li,span,td,th,a,blockquote,figcaption,div`), with `text`
+  containing no further `<`, i.e. a leaf element with no child tags — and
+  walks those spans in document order counting matches (exact substring
+  first, entity/whitespace-tolerant regex second) until it reaches the
+  requested occurrence. This mirrors the browser's `editEls` eligibility
+  rule (leaf element matching `EDIT_SELECTOR`, `children.length === 0`)
+  closely enough that document order lines up, and — unlike a naive
+  "text between any two tags" scan — it does NOT count occurrences sitting
+  in a non-editable but still tag-bounded spot, such as `<title>TBD</title>`
+  or a `<script>` string literal, which the overlay never offered as
+  editable in the first place. (An earlier draft of this fix used any
+  inter-tag text and was caught by the test fixture itself: a page titled
+  "TBD" with two "TBD" paragraphs mis-numbered the paragraphs' occurrences
+  by one because `<title>` counted as occurrence 0.)
+- **Known limitation, accepted as disproportionate to fix further:** this is
+  a regex over raw source, not a real parser, so it can be fooled by
+  pathological markup — e.g. a `>` inside a quoted attribute value throws
+  off tag boundary detection, and a nested editable-tag-named element deep
+  enough to defeat the `[^<]*` leaf check won't match at all (falls back to
+  "not found" → the comment-box fallback, never a silent wrong edit). For
+  real deliverable HTML (flyers, decks, one-pagers) — the tool's actual use
+  case — this is far more accurate than the previous global first-match
+  behavior and was not worth a full HTML parser for a local single-user
+  tool.
+
+### Write lock
+A module-level `threading.Lock` (`_LOCK`) now guards the read-modify-write
+in `_do_save` and the read-modify-write on `comments.json` in `/comment`,
+`/annotation`, and `/done` — the server is a `ThreadingHTTPServer`, so two
+requests landing close together (e.g. several saves fired in quick
+succession) are a real race, not a theoretical one.
+
+### Rolling per-save backups
+Every successful `/save` write now snapshots the file first, unconditionally
+(previously: once per server run). Filenames keep the existing
+`<stem>.backup-<timestamp>.html` shape but the timestamp now includes
+microseconds (`%Y-%m-%dT%H%M%S.%f`) so rapid saves can't collide, and after
+each backup the directory is pruned to the newest 20 backups per stem.
+
+### Edit becomes a toolbar toggle, off by default
+Direct text editing is no longer always-on. A new `✏️ Edit` button (present
+only when `window.__REVIEW_EDIT` is set, i.e. never in the `inject.py`
+static fallback) toggles `contentEditable` on the eligible element set.
+Comment, Draw, and Edit are mutually exclusive — activating any one turns
+the other two off — implemented via three `setXMode(on)` functions that
+each deactivate the others when turning on, rather than the old
+`syncEdit()` that only reacted to comment/draw state. `↶ Undo` is unchanged
+(still a standalone stack, still visible independent of which mode is
+active).
+
+### Auto-send comments in waves
+`review-listener.py` now touches `<dir>/.rv-activity` on every `/save`,
+`/comment`, and `/annotation` — a lightweight "something just happened"
+timestamp, independent of `comments.json`. `watch.sh`'s quiet window moved
+from a comments.json-size-stability counter (default 10s) to: unflushed
+`comments.json` content AND `now - mtime(.rv-activity) >= QUIET` (default
+45s). This means a wave won't fire just because comments have been quiet if
+she's still actively typing edits elsewhere — genuinely idle, not just
+comment-idle. Firing a wave does not end the review: the skill applies the
+new feedback, moves `comments.json` aside, and restarts `watch.sh` (this
+restart-to-keep-watching pattern already existed for the "comments" case;
+it's now the documented, load-bearing mechanism rather than incidental).
+`review.done` / the Done button is unchanged: immediate flush + end of
+review, watched for on every loop iteration regardless of quiet state.
+
+### Verification
+- `node --check review-overlay.js`, `python3 -m py_compile review-listener.py
+  inject.py`, `bash -n watch.sh`.
+- Scratch-directory test: HTML with two identical "TBD" paragraphs;
+  `occurrence=1` save changes only the second; ~10 concurrent saves to
+  distinct elements all land with none lost; entity-tolerant path
+  (`&trade;`) exercised with a non-zero occurrence; 25 rapid saves confirm
+  backups are pruned to 20.
+
+## Round 3 addendum (2026-07-05): edit-by-default + right-click comment
+
+User feedback after a live round ("the default status is to edit the text,
+and then I can add the comments on top of it") plus two smoke-test nits.
+
+- **Edit is ON by default** (served mode; the `inject.py` static fallback is
+  unchanged — no Edit button, comment/draw only). The round-2 mutual
+  exclusivity is softened into suspend/restore: internal `editPref`
+  (defaults `true`) holds the ✏️ Edit toggle's state, and effective editing
+  is `editPref && !commentMode && !drawMode`. Entering Comment or Draw
+  suspends editing (contentEditable off, button reads "✏️ Edit"); exiting
+  them returns to whatever `editPref` was — on, unless she toggled it off.
+  Clicking ✏️ Edit while suspended re-activates editing AND exits
+  comment/draw; clicking it while editing turns `editPref` off.
+- **Right-click → comment from any mode.** A `contextmenu` listener opens
+  the existing note box (same `openBox`/`saveComment` path, selector,
+  clipboard copy, `/comment` POST) on the right-clicked element, with the
+  native context menu suppressed. Right-clicks on overlay UI (toolbar, note
+  box, pins) keep the native menu. In draw mode the canvas covers the page,
+  so the handler resolves the element *underneath* via
+  `document.elementsFromPoint`, skipping overlay elements — right-click
+  commenting works there too. Not gated on `__REVIEW_EDIT`, so the static
+  fallback gets it as well.
+- **Cosmetics:** Draw button glyph changed ✏️ → 🖊 so it's distinct from the
+  Edit button; the note-box textarea gained `id="rv-note" name="rv-note"`
+  (silences Chrome's a11y warning about unlabeled form fields).
+- Verification: `node --check`; scratch harness re-run (occurrence/lock/
+  backup behavior unchanged — server code untouched this round); served
+  page grep confirms the default-on wiring and contextmenu handler are
+  delivered.

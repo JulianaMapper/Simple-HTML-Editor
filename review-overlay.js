@@ -19,6 +19,8 @@
   const comments = store.comments;
 
   let mode = false;
+  let drawMode = false;
+  let editPref = true;   // the ✏️ Edit toggle's state — editing is the default (served mode)
   let hoverEl = null;
 
   /* ---------- styles ---------- */
@@ -32,6 +34,8 @@
   #rv-toggle.rv-on { background: #c2543a; }
   #rv-draw { background: #1f1f1f; color: #fff; }
   #rv-draw.rv-on { background: #2f6fb0; }
+  #rv-edit { background: #1f1f1f; color: #fff; }
+  #rv-edit.rv-on { background: #3a8f5f; }
   #rv-done { background: #fff; color: #1f1f1f; display: none; }
   #rv-canvas { position: absolute; top: 0; left: 0; z-index: 2147482998; display: none; cursor: crosshair; }
   #rv-canvas.rv-on { display: block; }
@@ -71,7 +75,8 @@
   bar.id = 'rv-bar'; bar.className = 'rv-ui';
   bar.innerHTML = `<button id="rv-done" class="rv-btn">Done reviewing</button>
     ${EDIT ? '<button id="rv-undo" class="rv-btn">↶ Undo</button>' : ''}
-    <button id="rv-draw" class="rv-btn">✏️ Draw</button>
+    ${EDIT ? '<button id="rv-edit" class="rv-btn">✏️ Edit</button>' : ''}
+    <button id="rv-draw" class="rv-btn">🖊 Draw</button>
     <button id="rv-toggle" class="rv-btn">💬 Comment</button>`;
   document.body.appendChild(bar);
 
@@ -96,7 +101,7 @@
 
   const box = document.createElement('div');
   box.id = 'rv-box'; box.className = 'rv-ui';
-  box.innerHTML = `<textarea placeholder="What should change here?"></textarea>
+  box.innerHTML = `<textarea id="rv-note" name="rv-note" placeholder="What should change here?"></textarea>
     <div class="rv-row"><button id="rv-del">Delete</button>
     <button id="rv-cancel">Cancel</button><button id="rv-save">Save</button></div>`;
   document.body.appendChild(box);
@@ -114,6 +119,7 @@
   const toggleBtn = bar.querySelector('#rv-toggle');
   const doneBtn = bar.querySelector('#rv-done');
   const undoBtn = EDIT ? bar.querySelector('#rv-undo') : null;
+  const editBtn = EDIT ? bar.querySelector('#rv-edit') : null;
   const ta = box.querySelector('textarea');
   const isUI = el => el && el.closest && (el.closest('.rv-ui') || el.classList.contains('rv-pin'));
 
@@ -170,11 +176,11 @@
       return r.ok;
     } catch (e) { return false; }
   }
-  async function postSave(oldText, newText, el) {
+  async function postSave(oldText, newText, el, occurrence) {
     try {
       const r = await fetch(`${BASE}/save`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Review-Token': TOKEN },
-        body: JSON.stringify({ old: oldText, new: newText }),
+        body: JSON.stringify({ old: oldText, new: newText, occurrence: occurrence || 0 }),
       });
       const data = await r.json().catch(() => null);
       if (data && data.ok) showToast('Saved to file ✓');
@@ -272,13 +278,17 @@
   };
 
   /* ---------- comment mode events ---------- */
-  toggleBtn.onclick = () => {
-    mode = !mode;
+  function setCommentMode(on) {
+    mode = on;
     toggleBtn.classList.toggle('rv-on', mode);
     toggleBtn.textContent = mode ? '✕ Exit comments' : '💬 Comment';
     if (!mode && hoverEl) { hoverEl.classList.remove('rv-hl'); hoverEl = null; }
-    syncEdit();
-  };
+    if (mode && drawMode) setDrawMode(false);
+    // suspend editing while comment mode is on; exiting returns to the
+    // ✏️ Edit toggle's own state (which defaults to on)
+    applyEditState();
+  }
+  toggleBtn.onclick = () => setCommentMode(!mode);
   document.addEventListener('mouseover', e => {
     if (!mode || isUI(e.target)) return;
     if (hoverEl) hoverEl.classList.remove('rv-hl');
@@ -295,11 +305,26 @@
     openBox(el);
   }, true);
 
+  /* ---------- right-click → comment (works from any mode) ---------- */
+  document.addEventListener('contextmenu', e => {
+    let el = e.target;
+    if (isUI(el)) {
+      // over the draw canvas, comment on whatever sits underneath it;
+      // over real overlay UI (toolbar, note box, pins), keep the native menu
+      if (el !== canvas) return;
+      el = document.elementsFromPoint(e.clientX, e.clientY)
+        .find(n => n !== canvas && !isUI(n) && n !== document.documentElement);
+      if (!el) return;
+    }
+    e.preventDefault();
+    if (hoverEl) { hoverEl.classList.remove('rv-hl'); hoverEl = null; }
+    openBox(el);
+  });
+
   /* ---------- draw mode ---------- */
   const drawBtn = bar.querySelector('#rv-draw');
   const ctx = canvas.getContext('2d');
   const noteInput = drawbar.querySelector('#rv-draw-note');
-  let drawMode = false;
   let drawing = false, tool = 'pen', startX = 0, startY = 0;
   let baseSnap = null;              // canvas state before current in-progress shape
   const undoStack = [];            // dataURLs for undo
@@ -379,13 +404,15 @@
 
   function setDrawMode(on) {
     drawMode = on;
-    if (on && mode) toggleBtn.click();            // leave comment mode
+    if (on && mode) setCommentMode(false);
     if (on) sizeCanvas();
     canvas.classList.toggle('rv-on', on);
     drawbar.classList.toggle('rv-on', on);
     drawBtn.classList.toggle('rv-on', on);
-    drawBtn.textContent = on ? '✕ Exit draw' : '✏️ Draw';
-    syncEdit();
+    drawBtn.textContent = on ? '✕ Exit draw' : '🖊 Draw';
+    // suspend editing while draw mode is on; exiting returns to the
+    // ✏️ Edit toggle's own state (which defaults to on)
+    applyEditState();
   }
   drawBtn.onclick = () => setDrawMode(!drawMode);
   drawbar.querySelector('#rv-draw-cancel').onclick = () => {
@@ -409,27 +436,61 @@
     }
   };
 
-  /* ---------- direct text editing (gated on EDIT) ---------- */
-  const editUndo = [];   // {el, prev} stack, separate from draw's undoStack
+  /* ---------- direct text editing (gated on EDIT, toggled by ✏️ Edit) ---------- */
+  const editUndo = [];   // {el, prev, occurrence} stack, separate from draw's undoStack
   const EDIT_SELECTOR = 'h1,h2,h3,h4,h5,h6,p,li,span,td,th,a,blockquote,figcaption,div';
+  let editEls = [];       // eligible leaf elements, fixed at load; document order
 
-  function syncEdit() {
-    if (!EDIT) return;
-    const els = document.querySelectorAll('[data-rv-edit]');
-    if (mode || drawMode) {
-      els.forEach(el => { el.contentEditable = 'false'; });
-      document.body.classList.remove('rv-edit-on');
-    } else {
-      els.forEach(el => { el.contentEditable = 'true'; });
-      document.body.classList.add('rv-edit-on');
+  // Occurrence index (0-based) of `el` among editEls whose text equals
+  // `oldText`. `el`'s own current textContent is ignored in favor of
+  // `oldText` — callers pass the pre-edit (or pre-undo) snapshot — so the
+  // count reflects the state of the page at the moment that text existed,
+  // regardless of what el holds right now. This lets the server target the
+  // exact duplicate the reviewer touched instead of guessing the first match.
+  function computeOccurrence(el, oldText) {
+    let idx = -1, count = 0;
+    for (const candidate of editEls) {
+      const text = candidate === el ? oldText : candidate.textContent;
+      if (text === oldText) {
+        if (candidate === el) idx = count;
+        count++;
+      }
     }
+    return idx;
+  }
+
+  // Editing is effectively on when the ✏️ Edit toggle is on AND neither
+  // comment nor draw mode is active — those suspend it rather than clear it,
+  // so exiting them returns to whatever the toggle was set to (default: on).
+  function editActive() { return EDIT && editPref && !mode && !drawMode; }
+
+  function applyEditState() {
+    if (!EDIT) return;
+    const on = editActive();
+    document.querySelectorAll('[data-rv-edit]').forEach(el => {
+      el.contentEditable = on ? 'true' : 'false';
+    });
+    document.body.classList.toggle('rv-edit-on', on);
+    editBtn.classList.toggle('rv-on', on);
+    editBtn.textContent = on ? '✕ Exit edit' : '✏️ Edit';
   }
 
   if (EDIT) {
-    const editEls = [...document.querySelectorAll(EDIT_SELECTOR)].filter(el =>
+    editBtn.onclick = () => {
+      if (editActive()) {
+        editPref = false;                  // editing visibly on → turn it off
+      } else {
+        editPref = true;                   // off or suspended → make edit the active mode
+        if (mode) setCommentMode(false);
+        if (drawMode) setDrawMode(false);
+      }
+      applyEditState();
+    };
+
+    editEls = [...document.querySelectorAll(EDIT_SELECTOR)].filter(el =>
       el.children.length === 0 && el.textContent.trim().length > 0 && !el.closest('.rv-ui'));
-    editEls.forEach(el => { el.setAttribute('data-rv-edit', ''); el.contentEditable = 'true'; });
-    document.body.classList.add('rv-edit-on');
+    editEls.forEach(el => el.setAttribute('data-rv-edit', ''));
+    applyEditState();   // starts ON — editPref defaults to true
 
     let editSnap = null;
     let editHintShown = false;
@@ -442,12 +503,13 @@
         }
       });
       el.addEventListener('blur', () => {
-        // no mode guard: entering comment/draw mode blurs a focused box, and a
-        // real pending change must still reach the file
+        // no mode guard: leaving edit mode blurs a focused box, and a real
+        // pending change must still reach the file
         if (editSnap !== null && el.textContent !== editSnap) {
-          editUndo.push({ el, prev: editSnap });
+          const occurrence = computeOccurrence(el, editSnap);
+          editUndo.push({ el, prev: editSnap, occurrence });
           undoBtn.style.display = 'block';
-          postSave(editSnap, el.textContent, el);
+          postSave(editSnap, el.textContent, el, occurrence);
         }
         editSnap = null;
       });
@@ -457,8 +519,9 @@
       const last = editUndo.pop();
       if (!last) return;
       const cur = last.el.textContent;
+      const occurrence = computeOccurrence(last.el, cur);
       last.el.textContent = last.prev;
-      postSave(cur, last.prev, last.el);
+      postSave(cur, last.prev, last.el, occurrence);
       if (!editUndo.length) undoBtn.style.display = 'none';
     };
   }
