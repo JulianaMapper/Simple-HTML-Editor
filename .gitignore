@@ -4,6 +4,7 @@ comments.json
 comments.applied.json
 review.done
 .rv-activity
+.rv-server.out
 *.backup-*
 *.review.html
 annotation-layer-*.png

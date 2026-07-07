@@ -6,11 +6,11 @@
 #    (no /save, /comment, or /annotation activity) for QUIET seconds ->
 #    prints "wave": an INTERIM feedback wave, not the end of the review.
 #    Apply the new feedback, then restart this script to keep watching —
-#    it does not mean she's done.
+#    it does not mean the review is done.
 # Activity (including plain text edits, which never touch comments.json)
 # is tracked by the server in <dir>/.rv-activity, so a wave only fires once
-# she's actually paused, not merely because comments.json stopped growing
-# while she kept typing elsewhere.
+# the reviewer has actually paused, not merely because comments.json stopped
+# growing while they kept typing elsewhere.
 # Usage: watch.sh <dir> [quiet-seconds]
 DIR="$1"
 QUIET="${2:-45}"

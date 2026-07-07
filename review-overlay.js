@@ -439,19 +439,25 @@
   /* ---------- direct text editing (gated on EDIT, toggled by ✏️ Edit) ---------- */
   const editUndo = [];   // {el, prev, occurrence} stack, separate from draw's undoStack
   const EDIT_SELECTOR = 'h1,h2,h3,h4,h5,h6,p,li,span,td,th,a,blockquote,figcaption,div';
-  let editEls = [];       // eligible leaf elements, fixed at load; document order
+  // Inline formatting tags allowed INSIDE an editable element (must match
+  // _INLINE_TAGS in review-listener.py). An element whose descendants are
+  // all inline is editable as a whole; its inline children are absorbed
+  // rather than becoming nested contentEditable hosts.
+  const INLINE_OK = new Set(['STRONG', 'B', 'EM', 'I', 'U', 'A', 'SPAN', 'BR',
+    'SMALL', 'SUP', 'SUB', 'CODE', 'MARK']);
+  let editEls = [];       // eligible elements, fixed at load; document order
 
-  // Occurrence index (0-based) of `el` among editEls whose text equals
-  // `oldText`. `el`'s own current textContent is ignored in favor of
-  // `oldText` — callers pass the pre-edit (or pre-undo) snapshot — so the
-  // count reflects the state of the page at the moment that text existed,
+  // Occurrence index (0-based) of `el` among editEls whose innerHTML equals
+  // `oldHtml`. `el`'s own current innerHTML is ignored in favor of
+  // `oldHtml` — callers pass the pre-edit (or pre-undo) snapshot — so the
+  // count reflects the state of the page at the moment that content existed,
   // regardless of what el holds right now. This lets the server target the
   // exact duplicate the reviewer touched instead of guessing the first match.
-  function computeOccurrence(el, oldText) {
+  function computeOccurrence(el, oldHtml) {
     let idx = -1, count = 0;
     for (const candidate of editEls) {
-      const text = candidate === el ? oldText : candidate.textContent;
-      if (text === oldText) {
+      const rep = candidate === el ? oldHtml : candidate.innerHTML;
+      if (rep === oldHtml) {
         if (candidate === el) idx = count;
         count++;
       }
@@ -487,16 +493,35 @@
       applyEditState();
     };
 
-    editEls = [...document.querySelectorAll(EDIT_SELECTOR)].filter(el =>
-      el.children.length === 0 && el.textContent.trim().length > 0 && !el.closest('.rv-ui'));
-    editEls.forEach(el => el.setAttribute('data-rv-edit', ''));
+    // Eligible: matches EDIT_SELECTOR, has text, isn't overlay UI, and every
+    // descendant element (if any) is inline formatting. Document order.
+    // Then drop elements sitting inside an already-eligible ancestor — the
+    // ancestor's contentEditable covers them (data-rv-edit is assigned in
+    // document order, so ancestors are marked before descendants).
+    const candidates = [...document.querySelectorAll(EDIT_SELECTOR)].filter(el =>
+      el.textContent.trim().length > 0 && !el.closest('.rv-ui') &&
+      [...el.querySelectorAll('*')].every(c => INLINE_OK.has(c.tagName)));
+    editEls = candidates.filter(el => {
+      if (el.parentElement && el.parentElement.closest('[data-rv-edit]')) return false;
+      el.setAttribute('data-rv-edit', '');
+      return true;
+    });
     applyEditState();   // starts ON — editPref defaults to true
+
+    // Links inside an editable element must not navigate while editing —
+    // browsers generally suppress this inside contentEditable already, but
+    // make it a guarantee (a plain click just places the cursor).
+    document.addEventListener('click', e => {
+      if (!editActive()) return;
+      const a = e.target && e.target.closest && e.target.closest('a');
+      if (a && a.closest('[data-rv-edit]')) e.preventDefault();
+    }, true);
 
     let editSnap = null;
     let editHintShown = false;
     editEls.forEach(el => {
       el.addEventListener('focus', () => {
-        editSnap = el.textContent;
+        editSnap = el.innerHTML;
         if (!editHintShown) {
           editHintShown = true;
           showToast('Type your change, then click outside the box to save');
@@ -505,11 +530,11 @@
       el.addEventListener('blur', () => {
         // no mode guard: leaving edit mode blurs a focused box, and a real
         // pending change must still reach the file
-        if (editSnap !== null && el.textContent !== editSnap) {
+        if (editSnap !== null && el.innerHTML !== editSnap) {
           const occurrence = computeOccurrence(el, editSnap);
           editUndo.push({ el, prev: editSnap, occurrence });
           undoBtn.style.display = 'block';
-          postSave(editSnap, el.textContent, el, occurrence);
+          postSave(editSnap, el.innerHTML, el, occurrence);
         }
         editSnap = null;
       });
@@ -518,9 +543,9 @@
     undoBtn.onclick = () => {
       const last = editUndo.pop();
       if (!last) return;
-      const cur = last.el.textContent;
+      const cur = last.el.innerHTML;
       const occurrence = computeOccurrence(last.el, cur);
-      last.el.textContent = last.prev;
+      last.el.innerHTML = last.prev;
       postSave(cur, last.prev, last.el, occurrence);
       if (!editUndo.length) undoBtn.style.display = 'none';
     };

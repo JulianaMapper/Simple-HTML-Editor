@@ -68,11 +68,18 @@ def _inject(html):
     return html + snippet
 
 
+# A run of rendered whitespace may appear in source as literal whitespace
+# and/or any entity form of NBSP (U+00A0 renders as a space but sits in
+# source as &nbsp;/&#160;, which \s alone would not match).
+_WS_RUN = r"(?:\s|&nbsp;|&#160;|&#[xX][aA]0;)+"
+
+
 def _build_tolerant_pattern(old):
-    """Build a regex matching `old` (rendered textContent) against HTML
-    source, which may use entities and/or different whitespace than the
-    rendered text. Whitespace runs collapse to \\s+; other chars match
-    either their literal form or an equivalent HTML entity."""
+    """Build a regex matching `old` (rendered text) against HTML source,
+    which may use entities and/or different whitespace than the rendered
+    text. Whitespace runs (including NBSP) collapse to a tolerant run;
+    other chars match either their literal form or an equivalent HTML
+    entity."""
     parts = []
     i, n = 0, len(old)
     while i < n:
@@ -81,7 +88,7 @@ def _build_tolerant_pattern(old):
             j = i
             while j < n and old[j].isspace():
                 j += 1
-            parts.append(r"\s+")
+            parts.append(_WS_RUN)
             i = j
             continue
         alts = [re.escape(ch)]
@@ -112,57 +119,78 @@ def _escape_for_html(new):
     return "".join(out)
 
 
-# Must match EDIT_SELECTOR in review-overlay.js so the server's occurrence
-# count lines up with the browser's DOM-order occurrence count.
-_LEAF_TAGS = "h1|h2|h3|h4|h5|h6|p|li|span|td|th|a|blockquote|figcaption|div"
-_LEAF_RE = re.compile(
-    r"<(%s)\b[^>]*>([^<]*)</\1>" % _LEAF_TAGS, re.IGNORECASE
+# Must match EDIT_SELECTOR / INLINE_OK in review-overlay.js so the server's
+# occurrence count lines up with the browser's DOM-order occurrence count.
+_EDIT_TAGS = "h1|h2|h3|h4|h5|h6|p|li|span|td|th|a|blockquote|figcaption|div"
+_INLINE_TAGS = "strong|b|em|i|u|a|span|br|small|sup|sub|code|mark"
+# Inner content of an editable element: text plus (optionally) inline
+# formatting tags — but nothing else. Any non-inline tag inside breaks the
+# match, so containers of block content are skipped and their editable
+# descendants get matched individually instead (same rule as the overlay).
+_EDIT_CONTENT = r"(?:[^<]|<(?:%s)\b[^>]*>|</(?:%s)\s*>)*" % (_INLINE_TAGS, _INLINE_TAGS)
+_EDITABLE_RE = re.compile(
+    r"<(%s)\b[^>]*>(%s)</\1\s*>" % (_EDIT_TAGS, _EDIT_CONTENT), re.IGNORECASE
 )
 
 
-def _text_segment_spans(doc):
-    """Yield (start, end) spans of `doc` that are the inner text of a *leaf*
-    element matching one of the overlay's editable tag names — i.e. an
-    opening tag, then text with no further tags, then the matching closing
-    tag. This mirrors the client-side eligibility rule (leaf element,
-    `children.length === 0`) closely enough that document order here matches
-    `editEls` order in the browser. Restricting to these spans (rather than
-    any text between any two tags) avoids miscounting against the same
-    string sitting in a non-editable spot that still happens to be
-    tag-bounded, like <title>TBD</title> or a <script> literal — both would
-    otherwise look like an occurrence of "TBD" that the overlay never
-    offered as editable."""
-    for m in _LEAF_RE.finditer(doc):
+def _editable_spans(doc):
+    """Yield (start, end) spans of `doc` that are the inner content of an
+    element the overlay treats as editable: a tag from _EDIT_TAGS whose
+    content is text and/or inline formatting tags only. This mirrors the
+    client-side eligibility rule (EDIT_SELECTOR element, all descendant
+    elements inline, no editable ancestor — finditer's non-overlapping
+    left-to-right scan naturally absorbs inline children into their
+    container, just like the overlay does) closely enough that document
+    order here matches `editEls` order in the browser. Restricting to
+    these spans avoids miscounting against the same string sitting in a
+    non-editable spot like <title>TBD</title> or a <script> literal."""
+    for m in _EDITABLE_RE.finditer(doc):
         yield m.span(2)
 
 
-def _replace_nth_in_segments(doc, find_matches, replacement, occurrence):
-    """Walk text segments in document order; `find_matches(segment)` returns
-    a list of (start, end) spans local to that segment. Replace the
-    `occurrence`-th match (0-based, counted across all segments) with
-    `replacement`. Returns (new_doc, True) on success, (doc, False) if fewer
-    than occurrence+1 matches exist."""
-    count = 0
-    for seg_start, seg_end in _text_segment_spans(doc):
-        segment = doc[seg_start:seg_end]
-        for m_start, m_end in find_matches(segment):
-            if count == occurrence:
-                abs_start, abs_end = seg_start + m_start, seg_start + m_end
-                return doc[:abs_start] + replacement + doc[abs_end:], True
-            count += 1
-    return doc, False
+_TOKEN_RE = re.compile(r"(<[^>]*>)")
 
 
-def _exact_matches(segment, needle):
-    spans = []
-    start = 0
-    while True:
-        idx = segment.find(needle, start)
-        if idx == -1:
-            break
-        spans.append((idx, idx + len(needle)))
-        start = idx + 1
-    return spans
+def _fragment_tokens(fragment):
+    """Split a browser-serialized innerHTML fragment into tag tokens and
+    text-run tokens."""
+    return [t for t in _TOKEN_RE.split(fragment) if t]
+
+
+def _build_fragment_pattern(old):
+    """Build a regex matching a browser-serialized innerHTML fragment
+    against raw HTML source. Tag tokens match by tag name with any
+    attribute serialization (quote style, spacing); text runs are first
+    entity-decoded (browser serialization escapes &, <, >, NBSP) and then
+    matched with the entity-and-whitespace-tolerant text pattern."""
+    parts = []
+    for token in _fragment_tokens(old):
+        if token.startswith("<") and token.endswith(">"):
+            m = re.match(r"<\s*(/?)\s*([a-zA-Z][a-zA-Z0-9]*)", token)
+            if m:
+                closing, name = m.groups()
+                if closing:
+                    parts.append(r"(?i:</\s*%s\s*>)" % name)
+                else:
+                    parts.append(r"(?i:<%s\b[^>]*>)" % name)
+            else:
+                parts.append(re.escape(token))  # comment or malformed tag
+        else:
+            parts.append(_build_tolerant_pattern(html.unescape(token)))
+    return "".join(parts)
+
+
+def _escape_fragment_for_html(new):
+    """Escape a browser-serialized innerHTML fragment for insertion into
+    source: tags pass through verbatim; text runs are entity-decoded and
+    re-escaped so typed '&'/'™' etc. land as valid entities."""
+    out = []
+    for token in _fragment_tokens(new):
+        if token.startswith("<") and token.endswith(">"):
+            out.append(token)
+        else:
+            out.append(_escape_for_html(html.unescape(token)))
+    return "".join(out)
 
 
 def _prune_backups(keep=BACKUP_RETENTION):
@@ -188,33 +216,35 @@ def _backup():
 
 
 def _do_save(old, new, occurrence=0):
-    """Replace the `occurrence`-th (0-based) rendered-text match of `old`
-    with `new` in the original file. Tries an exact substring match first;
-    if that doesn't yield enough matches, falls back to an entity-and-
-    whitespace-tolerant regex, since `old` is the browser's rendered
-    textContent while the source may hold HTML entities and/or differently-
-    wrapped whitespace. Both paths only match within text-node spans (see
-    `_text_segment_spans`) so the count lines up with DOM occurrence order.
-    Returns True on success; on failure the file is left untouched."""
-    escaped_new = _escape_for_html(new)
+    """Replace the inner content of the `occurrence`-th (0-based) editable
+    element whose content matches `old` — a browser-serialized innerHTML
+    fragment (plain text for leaf elements; text + inline tags for
+    inline-formatted ones). Each editable span is tested for a *full*
+    content match: exact string equality first (fast path), else the
+    fragment-tolerant pattern, which absorbs entity forms, whitespace
+    wrapping, and attribute-serialization differences. A single ordered
+    pass keeps the occurrence index consistent even when duplicates use
+    different source forms (one literal '™', one '&trade;'). Returns True
+    on success; on failure the file is left untouched."""
+    if not old or occurrence < 0:
+        return False
+    escaped_new = _escape_fragment_for_html(new)
+    pattern = re.compile(_build_fragment_pattern(old))
 
     with _LOCK:
         doc = TARGET.read_text(encoding="utf-8")
 
-        new_doc, ok = _replace_nth_in_segments(
-            doc, lambda seg: _exact_matches(seg, old), escaped_new, occurrence
-        )
-        if not ok:
-            pattern = re.compile(_build_tolerant_pattern(old))
-            new_doc, ok = _replace_nth_in_segments(
-                doc,
-                lambda seg: [(m.start(), m.end()) for m in pattern.finditer(seg)],
-                escaped_new,
-                occurrence,
-            )
-        if not ok:
+        matches = []
+        for start, end in _editable_spans(doc):
+            content = doc[start:end]
+            if content == old or pattern.fullmatch(content):
+                matches.append((start, end))
+        if occurrence >= len(matches):
             print(f"[save] NOT FOUND (occurrence {occurrence}): {old[:60]!r}", flush=True)
             return False
+
+        start, end = matches[occurrence]
+        new_doc = doc[:start] + escaped_new + doc[end:]
 
         _backup()
         TARGET.write_text(new_doc, encoding="utf-8")

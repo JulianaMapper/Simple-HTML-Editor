@@ -222,7 +222,7 @@ and then I can add the comments on top of it") plus two smoke-test nits.
   (defaults `true`) holds the ✏️ Edit toggle's state, and effective editing
   is `editPref && !commentMode && !drawMode`. Entering Comment or Draw
   suspends editing (contentEditable off, button reads "✏️ Edit"); exiting
-  them returns to whatever `editPref` was — on, unless she toggled it off.
+  them returns to whatever `editPref` was — on, unless the reviewer toggled it off.
   Clicking ✏️ Edit while suspended re-activates editing AND exits
   comment/draw; clicking it while editing turns `editPref` off.
 - **Right-click → comment from any mode.** A `contextmenu` listener opens
@@ -241,3 +241,72 @@ and then I can add the comments on top of it") plus two smoke-test nits.
   backup behavior unchanged — server code untouched this round); served
   page grep confirms the default-on wiring and contextmenu handler are
   delivered.
+
+## Round 4 addendum (2026-07-05): inline formatting becomes editable
+
+Real-use bug from the NACCHO seat-drop deliverable: a paragraph ending in
+`<b style="...">Leave with a free trial.</b>` was not editable. Root cause
+confirmed against the file: both the overlay (leaf rule,
+`children.length === 0`) and the server (`[^<]*` leaf-span regex) excluded
+any element containing inline formatting children.
+
+### Design: innerHTML is now the save representation
+- **Client eligibility** (review-overlay.js): an element is editable when it
+  matches `EDIT_SELECTOR`, has non-empty text, isn't overlay UI, and every
+  descendant element is in `INLINE_OK`
+  (`strong,b,em,i,u,a,span,br,small,sup,sub,code,mark`). Elements inside an
+  already-eligible ancestor are skipped — the ancestor's contentEditable
+  covers them, avoiding nested editing hosts (document-order marking makes
+  this a one-pass check). Snapshots, blur-saves, undo, and occurrence
+  counting all switched from `textContent` to `innerHTML`, so the payload
+  carries the inline tags and the browser preserves them during typing.
+- **Server matching** (review-listener.py): editable spans are now the inner
+  content of `_EDIT_TAGS` elements whose content is text and/or inline tags
+  only (`_EDITABLE_RE` with a tempered content pattern; any non-inline tag
+  breaks the container match so its editable descendants are matched
+  individually — same absorption rule as the client). `_do_save` tests each
+  span for a FULL-content match in one ordered pass: exact string equality
+  (fast path) or `_build_fragment_pattern`, which matches tag tokens by name
+  with any attribute serialization (`(?i:<b\b[^>]*>)`) and text runs with
+  the entity/whitespace-tolerant pattern after `html.unescape` (browser
+  innerHTML escapes `& < >` and NBSP; source may hold any entity form, e.g.
+  `&deg;` vs the literal `°` the browser sends). Replacements go through
+  `_escape_fragment_for_html`: tags verbatim, text runs re-entity-escaped.
+- **Full-span (not substring) matching** also fixed a latent round-2/3
+  misalignment: the server used to count substring hits inside spans while
+  the client counted whole-element equality; both sides now count whole
+  contents, and one ordered pass (instead of exact-then-tolerant passes)
+  keeps occurrence indexes correct when duplicates use different source
+  forms (one literal `™`, one `&trade;`).
+- **NBSP whitespace fix**: `_build_tolerant_pattern`'s whitespace run now
+  matches `(?:\s|&nbsp;|&#160;|&#[xX][aA]0;)+` — U+00A0 is `.isspace()` in
+  Python but sits in source as `&nbsp;`, which `\s+` alone missed.
+- **Links while editing**: browsers already suppress navigation on plain
+  click inside contentEditable; a capture-phase click handler
+  (`editActive()` gated) preventDefaults clicks on `<a>` inside editable
+  elements to make it a guarantee.
+
+### Known limitations (accepted)
+- Unclosed editable tags in source (valid HTML, e.g. unclosed `<p>`) can't
+  be matched → not-found → comment-box fallback, never a wrong edit.
+- HTML comments inside an editable element break the span match (they
+  appear in browser innerHTML but not in `_EDIT_CONTENT`) → same safe
+  fallback.
+- Two elements differing only in whitespace amounts serialize to different
+  innerHTML (client counts them apart) but both match one tolerant pattern
+  (server counts them together) — a duplicate-occurrence edge that predates
+  this round; unchanged.
+
+### Verification
+- Full harness re-run green: old suite (occurrence, title exclusion,
+  entity, not-found, 10-way concurrency, backup pruning to 20, comment
+  lock) plus six new inline cases copied from the real file (bold-ending
+  paragraph, entities inside bold with re-escaping, link preservation,
+  duplicate inline paragraphs with occurrence=1, br+bold, out-of-range
+  occurrence fails safely).
+- Served a scratch COPY of the real seat-drop file: span scan finds the
+  bold-ending paragraph as exactly one editable span (title/script
+  excluded); live POST round-trips it with `<b style>` intact, the
+  browser-normalized `°`-for-`&deg;` variant matches tolerantly and
+  re-escapes on write, and the reverse (undo-direction) save restores the
+  original. `node --check`, `py_compile`, `bash -n` all pass.
